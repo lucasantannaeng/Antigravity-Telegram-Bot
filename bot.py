@@ -209,6 +209,17 @@ class StateDB:
                     timestamp REAL
                 )
             """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS linkedin_queue (
+                    id TEXT PRIMARY KEY,
+                    note_path TEXT,
+                    note_name TEXT,
+                    post_text TEXT,
+                    status TEXT DEFAULT 'pending',
+                    created_at REAL,
+                    updated_at REAL
+                )
+            """)
             conn.commit()
 
     def _get_scope_key(self, chat_id: int, topic_id: Optional[int] = None) -> str:
@@ -327,6 +338,34 @@ class StateDB:
         except Exception:
             pass
 
+    def save_linkedin_draft(self, draft_id: str, note_path: str, note_name: str, post_text: str):
+        with self._get_conn() as conn:
+            conn.execute("""
+                INSERT OR REPLACE INTO linkedin_queue (id, note_path, note_name, post_text, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'pending', ?, ?)
+            """, (draft_id, note_path, note_name, post_text, time.time(), time.time()))
+            conn.commit()
+
+    def get_linkedin_draft(self, draft_id: str) -> Optional[dict]:
+        with self._get_conn() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, note_path, note_name, post_text, status FROM linkedin_queue WHERE id = ?", (draft_id,))
+            row = cursor.fetchone()
+            if row:
+                return {
+                    "id": row[0],
+                    "note_path": row[1],
+                    "note_name": row[2],
+                    "post_text": row[3],
+                    "status": row[4]
+                }
+            return None
+
+    def update_linkedin_status(self, draft_id: str, status: str):
+        with self._get_conn() as conn:
+            conn.execute("UPDATE linkedin_queue SET status = ?, updated_at = ? WHERE id = ?", (status, time.time(), draft_id))
+            conn.commit()
+
 
 db = StateDB(DB_PATH)
 
@@ -442,8 +481,14 @@ async def generate_speech(text: str, out_path: Path) -> bool:
         await communicate.save(str(out_path))
         return True
     except Exception as e:
-        logger.error(f"EdgeTTS error: {e}")
-        return False
+        logger.warning(f"EdgeTTS primary voice ({TTS_VOICE}) failed: {e}. Attempting fallback voice pt-BR-FranciscaNeural...")
+        try:
+            communicate = edge_tts.Communicate(clean_text, "pt-BR-FranciscaNeural")
+            await communicate.save(str(out_path))
+            return True
+        except Exception as e2:
+            logger.error(f"EdgeTTS fallback error: {e2}")
+            return False
 
 
 # ── 6. Intelligent Query Classifier & Mode Injection ─────────────────────────
@@ -1824,6 +1869,125 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "cancel_action":
         await query.edit_message_text("❌ Operação cancelada.")
+
+    elif data.startswith("pub_li:"):
+        draft_id = data.split("pub_li:", 1)[1]
+        draft = db.get_linkedin_draft(draft_id)
+        if not draft:
+            await query.edit_message_text("⚠️ Rascunho não encontrado ou expirado no banco de dados.")
+            return
+
+        await query.edit_message_text(
+            f"⏳ <b>Disparando publicação no LinkedIn via Composio MCP...</b>\n\n<b>Fonte:</b> <code>{draft['note_name']}</code>",
+            parse_mode=ParseMode.HTML
+        )
+        try:
+            res = subprocess.run(
+                ["node", "D:/Projetos/linkedin-publisher.mjs", "--publish-draft", draft_id],
+                capture_output=True,
+                text=True,
+                cwd="D:/Projetos",
+                timeout=90
+            )
+            if res.returncode == 0:
+                db.update_linkedin_status(draft_id, "published")
+                await query.edit_message_text(
+                    f"✅ <b>Publicação realizada com sucesso no LinkedIn!</b>\n\n"
+                    f"📄 <b>Nota de Origem:</b> <code>{draft['note_name']}</code>\n"
+                    f"🏷️ <i>Status atualizado para 'linkedin: published' no Obsidian Vault.</i>\n\n"
+                    f"🎯 <i>Post de autoridade técnica industrial ativo no perfil!</i>",
+                    parse_mode=ParseMode.HTML
+                )
+            else:
+                err_text = (res.stderr or res.stdout or "Erro na execução").strip()
+                logger.error(f"Erro publicando LinkedIn: {err_text}")
+                await query.edit_message_text(
+                    f"❌ <b>Falha ao publicar no LinkedIn:</b>\n\n<code>{err_text[:400]}</code>",
+                    parse_mode=ParseMode.HTML
+                )
+        except Exception as e:
+            logger.error(f"Exceção ao publicar LinkedIn: {e}", exc_info=True)
+            await query.edit_message_text(f"❌ <b>Erro interno ao publicar:</b> <code>{e}</code>", parse_mode=ParseMode.HTML)
+
+    elif data.startswith("drop_li:"):
+        draft_id = data.split("drop_li:", 1)[1]
+        draft = db.get_linkedin_draft(draft_id)
+        note_name = draft["note_name"] if draft else draft_id
+        
+        try:
+            subprocess.run(
+                ["node", "D:/Projetos/linkedin-publisher.mjs", "--drop-draft", draft_id],
+                capture_output=True,
+                text=True,
+                cwd="D:/Projetos",
+                timeout=30
+            )
+        except Exception as e:
+            logger.warning(f"Erro chamando drop-draft no publisher: {e}")
+
+        db.update_linkedin_status(draft_id, "discarded")
+        await query.edit_message_text(
+            f"❌ <b>Rascunho descartado.</b>\n\n"
+            f"📄 <b>Fonte:</b> <code>{note_name}</code>\n"
+            f"🏷️ <i>Status no Obsidian atualizado para 'linkedin: discarded'.</i>",
+            parse_mode=ParseMode.HTML
+        )
+
+    elif data.startswith("regen_li:"):
+        draft_id = data.split("regen_li:", 1)[1]
+        draft = db.get_linkedin_draft(draft_id)
+        if not draft:
+            await query.edit_message_text("⚠️ Rascunho não encontrado.")
+            return
+
+        await query.edit_message_text(
+            f"🔄 <b>Regenerando redação sob novo ângulo de autoridade industrial...</b>\n\n<b>Fonte:</b> <code>{draft['note_name']}</code>",
+            parse_mode=ParseMode.HTML
+        )
+        try:
+            res = subprocess.run(
+                ["node", "D:/Projetos/linkedin-publisher.mjs", "--regen-draft", draft_id],
+                capture_output=True,
+                text=True,
+                cwd="D:/Projetos",
+                timeout=90
+            )
+            if res.returncode == 0:
+                updated = db.get_linkedin_draft(draft_id)
+                if updated:
+                    post_text = updated["post_text"]
+                    truncated = post_text[:2400] + "..." if len(post_text) > 2500 else post_text
+                    caption = (
+                        f"🔄 <b>Novo Rascunho de Autoridade Industrial Regenerado</b>\n\n"
+                        f"<b>Fonte:</b> <code>{updated['note_name']}</code>\n\n"
+                        f"<blockquote>{truncated.replace('<', '&lt;').replace('>', '&gt;')}</blockquote>\n\n"
+                        f"<i>Deseja publicar este post no seu LinkedIn pessoal?</i>"
+                    )
+                    keyboard = [
+                        [
+                            InlineKeyboardButton("✅ Publicar no LinkedIn", callback_data=f"pub_li:{draft_id}"),
+                            InlineKeyboardButton("🔄 Regerar Novamente", callback_data=f"regen_li:{draft_id}")
+                        ],
+                        [
+                            InlineKeyboardButton("❌ Descartar", callback_data=f"drop_li:{draft_id}")
+                        ]
+                    ]
+                    await query.edit_message_text(
+                        caption,
+                        reply_markup=InlineKeyboardMarkup(keyboard),
+                        parse_mode=ParseMode.HTML
+                    )
+                else:
+                    await query.edit_message_text("✅ Rascunho regerado com sucesso.")
+            else:
+                err_text = (res.stderr or res.stdout or "Erro na regeneração").strip()
+                await query.edit_message_text(
+                    f"❌ <b>Erro ao regerar rascunho:</b>\n<code>{err_text[:400]}</code>",
+                    parse_mode=ParseMode.HTML
+                )
+        except Exception as e:
+            logger.error(f"Exceção ao regerar rascunho: {e}", exc_info=True)
+            await query.edit_message_text(f"❌ <b>Erro interno ao regerar:</b> <code>{e}</code>", parse_mode=ParseMode.HTML)
 
     elif data == "agy_continue:latest":
         status_msg = await query.message.reply_text(
