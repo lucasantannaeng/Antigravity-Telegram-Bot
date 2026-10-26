@@ -44,7 +44,7 @@ async def run_doctor_audit(bot_token: str, groq_key: str, gemini_key: str, works
 
     # 2. Antigravity CLI (agy)
     try:
-        res = subprocess.run(["agy", "--version"], capture_output=True, text=True, timeout=15)
+        res = subprocess.run(["agy", "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15)
         agy_ver = res.stdout.strip()
         results["antigravity_cli"] = {
             "ok": res.returncode == 0 and len(agy_ver) > 0,
@@ -59,12 +59,22 @@ async def run_doctor_audit(bot_token: str, groq_key: str, gemini_key: str, works
 
     # 3. Hermes Agent
     try:
-        res = subprocess.run(["hermes", "--version"], capture_output=True, text=True, timeout=25)
-        hermes_ver = res.stdout.strip().split("\n")[0]
-        results["hermes_agent"] = {
-            "ok": res.returncode == 0 and len(hermes_ver) > 0,
-            "info": hermes_ver if res.returncode == 0 else f"Erro de execução (código {res.returncode})"
-        }
+        hermes_repo = Path("D:/hermes/hermes-agent")
+        if hermes_repo.exists():
+            if str(hermes_repo) not in sys.path:
+                sys.path.insert(0, str(hermes_repo))
+            from hermes_cli.version_info import get_version_info
+            hermes_ver = f"Hermes Agent v{get_version_info().base_version}"
+            results["hermes_agent"] = {"ok": True, "info": hermes_ver}
+        else:
+            utf8_env = {**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+            utf8_env.pop("PYTHONPATH", None)
+            res = subprocess.run(["hermes", "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", env=utf8_env, timeout=25)
+            hermes_ver = res.stdout.strip().split("\n")[0]
+            results["hermes_agent"] = {
+                "ok": res.returncode == 0 and len(hermes_ver) > 0,
+                "info": hermes_ver if res.returncode == 0 else f"Erro de execução (código {res.returncode})"
+            }
     except subprocess.TimeoutExpired:
         results["hermes_agent"] = {"ok": False, "info": "Timeout na execução (>25s)"}
     except FileNotFoundError:
@@ -93,13 +103,15 @@ async def run_doctor_audit(bot_token: str, groq_key: str, gemini_key: str, works
     try:
         comm = edge_tts.Communicate("OK", "pt-BR-AntonioNeural")
         test_out = BASE_DIR / "temp" / "doc_test.mp3"
+        test_out.parent.mkdir(parents=True, exist_ok=True)
         await comm.save(str(test_out))
         tts_lat = round((time.time() - t0) * 1000, 1)
         if test_out.exists():
             test_out.unlink()
         results["tts_engine"] = {"ok": True, "info": f"Edge Neural Voice ({tts_lat}ms)"}
     except Exception as e:
-        results["tts_engine"] = {"ok": False, "info": f"Erro TTS: {e}"}
+        err_short = str(e).split(", url=")[0][:80]
+        results["tts_engine"] = {"ok": False, "info": f"Erro TTS: {err_short}"}
 
     # 6. SQLite State Database
     try:
@@ -224,7 +236,8 @@ if __name__ == "__main__":
                 else:
                     audit["daemon_service"] = {"ok": False, "info": f"HTTP {m_resp.status_code}"}
         except Exception as e:
-            audit["daemon_service"] = {"ok": False, "info": f"Inacessível: {e}"}
+            err_msg = str(e).strip() or "Porta 8765 fechada / daemon inativo"
+            audit["daemon_service"] = {"ok": False, "info": f"Inacessível ({err_msg})"}
 
         # Check SQLite WAL Checkpoint
         try:

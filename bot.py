@@ -32,6 +32,7 @@ if sys.platform == "win32":
 
 import io
 import gc
+import html
 import json
 import time
 import ctypes
@@ -179,7 +180,7 @@ class StateDB:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS user_settings (
                     scope_id TEXT PRIMARY KEY,
-                    voice_out_enabled INTEGER DEFAULT 0,
+                    voice_out_enabled INTEGER DEFAULT 1,
                     active_model TEXT DEFAULT 'auto',
                     active_workspace TEXT DEFAULT '',
                     agent_mode TEXT DEFAULT 'build',
@@ -209,6 +210,14 @@ class StateDB:
                     timestamp REAL
                 )
             """)
+            # Ensure linkedin_queue has angle column
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='linkedin_queue'")
+            if cursor.fetchone():
+                cursor.execute("PRAGMA table_info(linkedin_queue)")
+                l_cols = [col[1] for col in cursor.fetchall()]
+                if "angle" not in l_cols:
+                    conn.execute("ALTER TABLE linkedin_queue ADD COLUMN angle INTEGER DEFAULT 0")
+
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS linkedin_queue (
                     id TEXT PRIMARY KEY,
@@ -216,6 +225,7 @@ class StateDB:
                     note_name TEXT,
                     post_text TEXT,
                     status TEXT DEFAULT 'pending',
+                    angle INTEGER DEFAULT 0,
                     created_at REAL,
                     updated_at REAL
                 )
@@ -240,7 +250,7 @@ class StateDB:
                     "agent_mode": row[3] or "build"
                 }
             return {
-                "voice_out_enabled": False,
+                "voice_out_enabled": True,
                 "active_model": "auto",
                 "active_workspace": DEFAULT_WORKSPACE,
                 "agent_mode": "build"
@@ -349,7 +359,7 @@ class StateDB:
     def get_linkedin_draft(self, draft_id: str) -> Optional[dict]:
         with self._get_conn() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, note_path, note_name, post_text, status FROM linkedin_queue WHERE id = ?", (draft_id,))
+            cursor.execute("SELECT id, note_path, note_name, post_text, status, angle FROM linkedin_queue WHERE id = ?", (draft_id,))
             row = cursor.fetchone()
             if row:
                 return {
@@ -357,7 +367,8 @@ class StateDB:
                     "note_path": row[1],
                     "note_name": row[2],
                     "post_text": row[3],
-                    "status": row[4]
+                    "status": row[4],
+                    "angle": row[5] if len(row) > 5 else 0
                 }
             return None
 
@@ -871,6 +882,7 @@ async def register_bot_commands(application):
         BotCommand("ls", "📂 Listar arquivos do workspace ativo"),
         BotCommand("cat", "📄 Exibir conteúdo de um arquivo"),
         BotCommand("tasks", "📋 Ver tarefas compartilhadas com Hermes"),
+        BotCommand("linkedin", "🏭 Sugerir novo post técnico para o LinkedIn"),
         BotCommand("debate", "🤝 Debater tema técnico entre Antigravity e Hermes"),
         BotCommand("hermes", "🪽 Delegar tarefa para o Hermes Agent"),
         BotCommand("cancel", "🛑 Cancelar processo em execução"),
@@ -1584,6 +1596,42 @@ async def debate_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await send_smart_delivery(chat_id, topic_id, formatted_debate, context, status_message=status_msg, reply_to_message_id=update.message.message_id)
 
 
+async def linkedin_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not is_authorized(user.id):
+        return
+
+    chat_id = update.effective_chat.id
+    topic_id = update.message.message_thread_id if update.message else None
+    status_msg = await update.message.reply_text(
+        "🏭 <b>Varrendo Obsidian Vault e gerando rascunho de autoridade industrial para o LinkedIn...</b>",
+        message_thread_id=topic_id,
+        parse_mode=ParseMode.HTML
+    )
+    try:
+        res = await asyncio.to_thread(
+            subprocess.run,
+            ["node", "--no-warnings", "D:/Projetos/linkedin-publisher.mjs", "--force"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd="D:/Projetos",
+            timeout=90
+        )
+        if res.returncode == 0:
+            await status_msg.delete()
+        else:
+            err_text = html.escape((res.stderr or res.stdout or "Falha ao gerar rascunho").strip()[:400])
+            await status_msg.edit_text(
+                f"❌ <b>Erro ao gerar sugestão do LinkedIn:</b>\n<code>{err_text}</code>",
+                parse_mode=ParseMode.HTML
+            )
+    except Exception as e:
+        err_msg = html.escape(str(e)[:400])
+        await status_msg.edit_text(f"❌ <b>Erro interno:</b> <code>{err_msg}</code>", parse_mode=ParseMode.HTML)
+
+
 # ── 10. Message Handlers (Voice, Photo, Document, Text) ───────────────────────
 
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1827,6 +1875,29 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
     logger.error("Exceção não tratada capturada pelo Telegram error handler:", exc_info=err)
 
 
+async def safe_edit_callback_text(
+    query,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    parse_mode: Optional[str] = ParseMode.HTML
+) -> bool:
+    """Safely edits callback messages with HTML fallback to avoid Telegram API parse crashes."""
+    try:
+        await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+        return True
+    except Exception as e:
+        logger.warning(f"Erro ao editar mensagem de callback com {parse_mode}: {e}. Retentando como texto puro...")
+        try:
+            clean = formatters.strip_markdown(text)
+            for tag in ["<b>", "</b>", "<code>", "</code>", "<i>", "</i>", "<blockquote>", "</blockquote>"]:
+                clean = clean.replace(tag, "")
+            await query.edit_message_text(clean, reply_markup=reply_markup, parse_mode=None)
+            return True
+        except Exception as e2:
+            logger.error(f"Falha crítica editando mensagem de callback: {e2}")
+            return False
+
+
 # ── 11. Callbacks Handler ────────────────────────────────────────────────────
 
 async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1861,7 +1932,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cmd = PENDING_CONFIRMATIONS.pop(confirm_id, None)
         if cmd:
             await query.edit_message_text(f"⚡ **Executando comando confirmado:** `{cmd}`...", parse_mode=ParseMode.MARKDOWN)
-            res = subprocess.run(["powershell.exe", "-NoProfile", "-Command", cmd], capture_output=True, text=True, cwd=root_ws, timeout=120)
+            res = await asyncio.to_thread(subprocess.run, ["powershell.exe", "-NoProfile", "-Command", cmd], capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=root_ws, timeout=120)
             out = res.stdout.strip() or res.stderr.strip() or "(Executado com sucesso)"
             await query.edit_message_text(f"⚡ **Resultado de `{cmd}`:**\n```\n{out}\n```", parse_mode=ParseMode.MARKDOWN)
         else:
@@ -1874,51 +1945,63 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         draft_id = data.split("pub_li:", 1)[1]
         draft = db.get_linkedin_draft(draft_id)
         if not draft:
-            await query.edit_message_text("⚠️ Rascunho não encontrado ou expirado no banco de dados.")
+            await safe_edit_callback_text(query, "⚠️ Rascunho não encontrado ou expirado no banco de dados.", parse_mode=None)
             return
 
-        await query.edit_message_text(
-            f"⏳ <b>Disparando publicação no LinkedIn via Composio MCP...</b>\n\n<b>Fonte:</b> <code>{draft['note_name']}</code>",
+        note_title = html.escape(str(draft.get('note_name') or draft_id))
+        await safe_edit_callback_text(
+            query,
+            f"⏳ <b>Disparando publicação no LinkedIn via Composio MCP...</b>\n\n<b>Fonte:</b> <code>{note_title}</code>",
             parse_mode=ParseMode.HTML
         )
         try:
-            res = subprocess.run(
-                ["node", "D:/Projetos/linkedin-publisher.mjs", "--publish-draft", draft_id],
+            res = await asyncio.to_thread(
+                subprocess.run,
+                ["node", "--no-warnings", "D:/Projetos/linkedin-publisher.mjs", "--publish-draft", draft_id],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd="D:/Projetos",
                 timeout=90
             )
             if res.returncode == 0:
                 db.update_linkedin_status(draft_id, "published")
-                await query.edit_message_text(
+                await safe_edit_callback_text(
+                    query,
                     f"✅ <b>Publicação realizada com sucesso no LinkedIn!</b>\n\n"
-                    f"📄 <b>Nota de Origem:</b> <code>{draft['note_name']}</code>\n"
+                    f"📄 <b>Nota de Origem:</b> <code>{note_title}</code>\n"
                     f"🏷️ <i>Status atualizado para 'linkedin: published' no Obsidian Vault.</i>\n\n"
                     f"🎯 <i>Post de autoridade técnica industrial ativo no perfil!</i>",
                     parse_mode=ParseMode.HTML
                 )
             else:
-                err_text = (res.stderr or res.stdout or "Erro na execução").strip()
+                err_text = html.escape((res.stderr or res.stdout or "Erro na execução").strip()[:400])
                 logger.error(f"Erro publicando LinkedIn: {err_text}")
-                await query.edit_message_text(
-                    f"❌ <b>Falha ao publicar no LinkedIn:</b>\n\n<code>{err_text[:400]}</code>",
+                await safe_edit_callback_text(
+                    query,
+                    f"❌ <b>Falha ao publicar no LinkedIn:</b>\n\n<code>{err_text}</code>",
                     parse_mode=ParseMode.HTML
                 )
         except Exception as e:
+            err_msg = html.escape(str(e)[:400])
             logger.error(f"Exceção ao publicar LinkedIn: {e}", exc_info=True)
-            await query.edit_message_text(f"❌ <b>Erro interno ao publicar:</b> <code>{e}</code>", parse_mode=ParseMode.HTML)
+            await safe_edit_callback_text(query, f"❌ <b>Erro interno ao publicar:</b> <code>{err_msg}</code>", parse_mode=ParseMode.HTML)
 
     elif data.startswith("drop_li:"):
         draft_id = data.split("drop_li:", 1)[1]
         draft = db.get_linkedin_draft(draft_id)
         note_name = draft["note_name"] if draft else draft_id
+        note_title = html.escape(str(note_name))
         
         try:
-            subprocess.run(
-                ["node", "D:/Projetos/linkedin-publisher.mjs", "--drop-draft", draft_id],
+            await asyncio.to_thread(
+                subprocess.run,
+                ["node", "--no-warnings", "D:/Projetos/linkedin-publisher.mjs", "--drop-draft", draft_id],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd="D:/Projetos",
                 timeout=30
             )
@@ -1926,9 +2009,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             logger.warning(f"Erro chamando drop-draft no publisher: {e}")
 
         db.update_linkedin_status(draft_id, "discarded")
-        await query.edit_message_text(
+        await safe_edit_callback_text(
+            query,
             f"❌ <b>Rascunho descartado.</b>\n\n"
-            f"📄 <b>Fonte:</b> <code>{note_name}</code>\n"
+            f"📄 <b>Fonte:</b> <code>{note_title}</code>\n"
             f"🏷️ <i>Status no Obsidian atualizado para 'linkedin: discarded'.</i>",
             parse_mode=ParseMode.HTML
         )
@@ -1937,18 +2021,23 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         draft_id = data.split("regen_li:", 1)[1]
         draft = db.get_linkedin_draft(draft_id)
         if not draft:
-            await query.edit_message_text("⚠️ Rascunho não encontrado.")
+            await safe_edit_callback_text(query, "⚠️ Rascunho não encontrado.", parse_mode=None)
             return
 
-        await query.edit_message_text(
-            f"🔄 <b>Regenerando redação sob novo ângulo de autoridade industrial...</b>\n\n<b>Fonte:</b> <code>{draft['note_name']}</code>",
+        note_title = html.escape(str(draft.get('note_name') or draft_id))
+        await safe_edit_callback_text(
+            query,
+            f"🔄 <b>Regenerando redação sob novo ângulo de autoridade industrial...</b>\n\n<b>Fonte:</b> <code>{note_title}</code>",
             parse_mode=ParseMode.HTML
         )
         try:
-            res = subprocess.run(
-                ["node", "D:/Projetos/linkedin-publisher.mjs", "--regen-draft", draft_id],
+            res = await asyncio.to_thread(
+                subprocess.run,
+                ["node", "--no-warnings", "D:/Projetos/linkedin-publisher.mjs", "--regen-draft", draft_id],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 cwd="D:/Projetos",
                 timeout=90
             )
@@ -1957,10 +2046,11 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if updated:
                     post_text = updated["post_text"]
                     truncated = post_text[:2400] + "..." if len(post_text) > 2500 else post_text
+                    escaped_text = html.escape(truncated)
                     caption = (
                         f"🔄 <b>Novo Rascunho de Autoridade Industrial Regenerado</b>\n\n"
-                        f"<b>Fonte:</b> <code>{updated['note_name']}</code>\n\n"
-                        f"<blockquote>{truncated.replace('<', '&lt;').replace('>', '&gt;')}</blockquote>\n\n"
+                        f"<b>Fonte:</b> <code>{note_title}</code>\n\n"
+                        f"<blockquote>{escaped_text}</blockquote>\n\n"
                         f"<i>Deseja publicar este post no seu LinkedIn pessoal?</i>"
                     )
                     keyboard = [
@@ -1972,22 +2062,25 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             InlineKeyboardButton("❌ Descartar", callback_data=f"drop_li:{draft_id}")
                         ]
                     ]
-                    await query.edit_message_text(
+                    await safe_edit_callback_text(
+                        query,
                         caption,
                         reply_markup=InlineKeyboardMarkup(keyboard),
                         parse_mode=ParseMode.HTML
                     )
                 else:
-                    await query.edit_message_text("✅ Rascunho regerado com sucesso.")
+                    await safe_edit_callback_text(query, "✅ Rascunho regerado com sucesso.", parse_mode=None)
             else:
-                err_text = (res.stderr or res.stdout or "Erro na regeneração").strip()
-                await query.edit_message_text(
-                    f"❌ <b>Erro ao regerar rascunho:</b>\n<code>{err_text[:400]}</code>",
+                err_text = html.escape((res.stderr or res.stdout or "Erro na regeneração").strip()[:400])
+                await safe_edit_callback_text(
+                    query,
+                    f"❌ <b>Erro ao regerar rascunho:</b>\n<code>{err_text}</code>",
                     parse_mode=ParseMode.HTML
                 )
         except Exception as e:
+            err_msg = html.escape(str(e)[:400])
             logger.error(f"Exceção ao regerar rascunho: {e}", exc_info=True)
-            await query.edit_message_text(f"❌ <b>Erro interno ao regerar:</b> <code>{e}</code>", parse_mode=ParseMode.HTML)
+            await safe_edit_callback_text(query, f"❌ <b>Erro interno ao regerar:</b> <code>{err_msg}</code>", parse_mode=ParseMode.HTML)
 
     elif data == "agy_continue:latest":
         status_msg = await query.message.reply_text(
@@ -2218,7 +2311,7 @@ def acquire_singleton_lock(mutex_name: str = "Local\\AntigravityTelegramBot_Sing
     return True
 
 
-def wait_for_network(max_wait_seconds: int = 45) -> bool:
+def wait_for_network(max_wait_seconds: int = 90) -> bool:
     """Waits for network / DNS connectivity on system boot before starting polling."""
     logger.info("Verificando conectividade com api.telegram.org...")
     start_t = time.time()
@@ -2242,7 +2335,7 @@ def main():
         sys.exit(1)
 
     # Boot stabilization: wait for network connection
-    wait_for_network(45)
+    wait_for_network(90)
 
     logger.info("🚀 Iniciando Antigravity Telegram Bot v6.0 (Ultimate Edition)...")
     logger.info(f"📁 Workspace Padrão: {DEFAULT_WORKSPACE}")
@@ -2278,6 +2371,7 @@ def main():
     application.add_handler(CommandHandler("diff", diff_command))
     application.add_handler(CommandHandler("commit", commit_command))
     application.add_handler(CommandHandler("tasks", blackboard_command))
+    application.add_handler(CommandHandler("linkedin", linkedin_command))
     application.add_handler(CommandHandler("blackboard", blackboard_command))
     application.add_handler(CommandHandler("debate", debate_command))
     application.add_handler(CommandHandler("consult", debate_command))
@@ -2296,15 +2390,13 @@ def main():
     application.add_handler(MessageHandler(filters.Document.ALL, handle_document_message))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
 
-    # Resilience Polling Loop with queue retention
-    while True:
-        try:
-            logger.info("Polling iniciado (drop_pending_updates=False)...")
-            application.run_polling(drop_pending_updates=False)
-            break
-        except Exception as e:
-            logger.error(f"Polling connection drop: {e}. Reconectando em 5s...", exc_info=True)
-            time.sleep(5)
+    # Resilience Polling Loop with queue retention & supervisor auto-restart
+    try:
+        logger.info("Polling iniciado (drop_pending_updates=False)...")
+        application.run_polling(drop_pending_updates=False)
+    except Exception as e:
+        logger.error(f"Polling connection drop ou erro fatal: {e}. Encerrando para reinício via supervisor...", exc_info=True)
+        sys.exit(1)
 
 
 if __name__ == "__main__":

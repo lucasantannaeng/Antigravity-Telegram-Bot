@@ -1,5 +1,5 @@
 # Antigravity Telegram Bot - Task Scheduler Registration for 24/7 Persistence
-# Registers a scheduled task that runs at logon with highest privileges and auto-restart on failure
+# Registers a scheduled task that runs at logon under the current user profile with watchdog supervisor
 
 $ErrorActionPreference = "Stop"
 
@@ -18,56 +18,59 @@ if ($existingTask) {
     Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
 }
 
-# Create action: run the VBS script silently
-$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$VbsScript`""
+# Create action: run the VBS script silently in supervised mode
+$action = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$VbsScript`" --supervise"
 
-# Trigger: At logon
+# Trigger: At logon of current user
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 
-# Settings: Run with highest privileges, restart on failure, don't stop on idle
+# Settings: Run on battery, start when available, restart on failure, infinite execution limit
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
     -DontStopIfGoingOnBatteries `
     -StartWhenAvailable `
-    -RunOnlyIfNetworkAvailable `
     -ExecutionTimeLimit (New-TimeSpan -Hours 0) `
-    -RestartCount 3 `
-    -RestartInterval (New-TimeSpan -Minutes 5) `
-    -Priority BelowNormal
+    -RestartCount 5 `
+    -RestartInterval (New-TimeSpan -Minutes 1) `
+    -Priority 7
 
-# Register task (requires admin for RunLevel=Highest)
+# Register task under current user profile (essential for %USERPROFILE%, Gemini/Antigravity auth tokens)
+$currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+
 try {
     Register-ScheduledTask `
         -TaskName $TaskName `
         -Action $action `
         -Trigger $trigger `
         -Settings $settings `
-        -User "SYSTEM" `
+        -User $currentUser `
         -RunLevel Highest `
         -Force
     
-    Write-Host "✅ Tarefa '$TaskName' registrada com sucesso!" -ForegroundColor Green
-    Write-Host "   - Executa no logon do Windows (SYSTEM)" -ForegroundColor Gray
-    Write-Host "   - Prioridade BelowNormal (não impacta boot)" -ForegroundColor Gray
-    Write-Host "   - Auto-restart em falha (3 tentativas, 5 min)" -ForegroundColor Gray
-    Write-Host "   - Apenas se rede disponível" -ForegroundColor Gray
+    Write-Host "✅ Tarefa '$TaskName' registrada com sucesso para: $currentUser (RunLevel Highest)!" -ForegroundColor Green
 } catch {
-    Write-Host "⚠️ Falha ao registrar como SYSTEM. Tentando como usuário atual..." -ForegroundColor Yellow
-    try {
-        $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-        Register-ScheduledTask `
-            -TaskName $TaskName `
-            -Action $action `
-            -Trigger $trigger `
-            -Settings $settings `
-            -User $currentUser `
-            -RunLevel Highest `
-            -Force
-        Write-Host "✅ Tarefa registrada para usuário atual: $currentUser" -ForegroundColor Green
-    } catch {
-        Write-Host "❌ Erro ao registrar tarefa: $_" -ForegroundColor Red
-        Write-Host "Execute este script como Administrador para registrar como SYSTEM." -ForegroundColor Red
-    }
+    Write-Host "⚠️ Não foi possível registrar com RunLevel Highest. Registrando em nível padrão..." -ForegroundColor Yellow
+    Register-ScheduledTask `
+        -TaskName $TaskName `
+        -Action $action `
+        -Trigger $trigger `
+        -Settings $settings `
+        -User $currentUser `
+        -Force
+    Write-Host "✅ Tarefa '$TaskName' registrada com sucesso para: $currentUser (RunLevel Standard)!" -ForegroundColor Green
+}
+
+Write-Host "   - Executa no logon de: $currentUser" -ForegroundColor Gray
+Write-Host "   - Watchdog Supervisor: --supervise" -ForegroundColor Gray
+Write-Host "   - Auto-restart em falha (5 tentativas, 1 min)" -ForegroundColor Gray
+Write-Host "   - Sem restrição de rede no boot (aguarda via wait_for_network)" -ForegroundColor Gray
+
+# Start the scheduled task immediately
+try {
+    Start-ScheduledTask -TaskName $TaskName
+    Write-Host "🚀 Tarefa iniciada no Task Scheduler!" -ForegroundColor Green
+} catch {
+    Write-Host "⚠️ Falha ao disparar tarefa imediatamente: $_" -ForegroundColor Yellow
 }
 
 Write-Host ""
