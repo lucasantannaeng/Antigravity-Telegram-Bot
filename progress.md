@@ -1,5 +1,25 @@
 # Progress - Antigravity Telegram Bot 24/7 Resilience & Voice Delivery
 
+- **07/11/2026**:
+  - `formatters.py`: Reestruturação completa do motor fonético de TTS:
+    - Removido corte rígido de 6000 caracteres e a mensagem literal falada `"Áudio completo resumido por limite de tempo"`.
+    - Implementada a função `split_text_for_speech(text, max_chunk_chars=4500, max_parts=3)` para divisão em partes sequenciais por sentenças/parágrafos.
+    - Sanitização integral de Markdown links `[Texto](url)` -> `Texto`, wikilinks `[[path/nota]]` -> `nota`, colchetes, chaves, parênteses e aspas.
+    - Conversão fonética de moedas (`R$ 1.500,50` -> `1.500,50 reais`), porcentagens (`10%` -> `10 por cento`), operadores (`->`, `=>`, `!=`, `==`, `>=`, `<=`, `±`, `&`).
+    - Substituição de underscores residuais em identificadores por espaços (`voice_out_enabled` -> `voice out enabled`) e expansão de extensões (`bot.py` -> `bot ponto py`).
+    - Preservação estrita de enclises pronominais legítimas (`Lembre-se`, `diga-me`).
+    - Correção do regex de pontuação evitando inserção indevida de espaços em números e horários (`1.500,50`, `14:30`, `v1.38.0`).
+  - `bot.py`:
+    - Atualizado `send_smart_delivery` para despachar áudios particionados sequencialmente (`Parte 1/N`, `Parte 2/N`) caso o texto seja longo, mantendo áudio único direto em mensagens normais.
+    - Blindagem de timeout no envio de voz: `send_voice` configurado com `write_timeout=180.0, read_timeout=120.0, connect_timeout=30.0`.
+    - `ApplicationBuilder` blindado com `HTTPXRequest(connect_timeout=30.0, read_timeout=60.0, write_timeout=120.0, pool_timeout=30.0)`.
+    - `execute_hermes_prompt` parametrizado com `-Q --oneshot` para execuções não-interativas diretas.
+  - Testes e Validação:
+    - `test_formatters.py`: 12/12 testes aprovados (100% OK).
+    - `test_tts_regression.py`: 5/5 testes de regressão aprovados (100% OK).
+    - `doctor.py`: todos os subsistemas operacionais e saudáveis (Telegram API, Antigravity CLI, Hermes Agent, FreeLLM, STT, TTS, SQLite).
+    - Processo supervisionado reiniciado com sucesso (PID 18320, `python.exe bot.py`).
+
 - **26/10/2026**:
   - `bot.py`: implementado `html.escape`, `safe_edit_callback_text`, default `voice_out_enabled = 1`, tolerância de 90s em `wait_for_network`, migração de schema `angle` no `linkedin_queue`.
   - `state.db`: registros de `user_settings` atualizados para voz ativada.

@@ -3,9 +3,12 @@
 Regression test suite for Antigravity-Telegram-Bot TTS (Text-to-Speech) module.
 Ensures:
 1. EdgeTTS connects to valid native endpoint without 429/403 errors.
-2. formatters.prepare_text_for_speech formats complex markdown, links and tables cleanly.
-3. bot.generate_speech synthesizes valid MP3 audio (>2KB) with correct audio headers.
-4. Fallback voice mechanism activates gracefully when needed.
+2. formatters.prepare_text_for_speech sanitizes special characters, markdown links,
+   wikilinks, brackets, underscores, currency, and operators completely.
+3. formatters.split_text_for_speech chunks long responses into sequential voice parts
+   without mid-sentence truncation or the artificial "resumido por limite de tempo" cutoff.
+4. bot.generate_speech synthesizes valid MP3 audio (>2KB) with correct audio headers.
+5. Fallback voice mechanism activates gracefully when needed.
 """
 
 import sys
@@ -48,13 +51,67 @@ def test_prepare_text_for_speech():
     print("  [PASS] Sanitização fonética de Markdown/Tabelas/Links aprovada.")
 
 
+def test_special_characters_sanitization():
+    """Ensure brackets, quotes, operators, currency, wikilinks and underscores are never read phonetically."""
+    raw = (
+        "Consulte [Documentação Oficial](https://example.com) e a nota [[03_Recursos/Guia_Mestre]].\n"
+        "Valor: R$ 1.500,50 com taxa de 10%. Variável `voice_out_enabled` no arquivo `bot.py`.\n"
+        "Comparação: 10 >= 5 e x != y e A -> B. Lista:\n"
+        "* Item A\n"
+        "* Item B"
+    )
+    cleaned = formatters.prepare_text_for_speech(raw)
+
+    # Brackets and raw links must be stripped
+    assert "[" not in cleaned and "]" not in cleaned, f"Colchetes encontrados no áudio: {cleaned}"
+    assert "[[" not in cleaned and "]]" not in cleaned, f"Wikilinks não convertidos: {cleaned}"
+    assert "{" not in cleaned and "}" not in cleaned, f"Chaves encontradas no áudio: {cleaned}"
+    assert "`" not in cleaned, f"Backticks encontrados: {cleaned}"
+
+    # Currency and math operators
+    assert "1.500,50 reais" in cleaned, f"Moeda R$ não convertida para reais: {cleaned}"
+    assert "10 por cento" in cleaned, f"Porcentagem não convertida: {cleaned}"
+    assert "maior ou igual a" in cleaned, f"Operador >= não convertido: {cleaned}"
+    assert "diferente de" in cleaned, f"Operador != não convertido: {cleaned}"
+    assert "para" in cleaned, f"Operador -> não convertido: {cleaned}"
+
+    # Identifiers & file extensions
+    assert "voice out enabled" in cleaned, f"Underscore em identificador não convertido em espaço: {cleaned}"
+    assert "bot ponto py" in cleaned, f"Extensão bot.py não convertida em ponto py: {cleaned}"
+    assert "Guia Mestre" in cleaned, f"Título de wikilink não preservado: {cleaned}"
+
+    # No forbidden symbol words
+    assert "resumido por limite de tempo" not in cleaned, "Mensagem de corte indevida detectada"
+    print("  [PASS] Blindagem de caracteres especiais e operadores aprovada.")
+
+
+def test_split_text_for_speech_no_cutoff():
+    """Ensure long responses are split into logical chunks without cutting off by 'limite de tempo'."""
+    raw_long = (
+        "Este é um parágrafo longo de análise técnica e comportamental gerado pelo Antigravity. "
+        "Ele detalha métricas de desempenho, consumo de recursos e validação de requisitos funcionais. "
+        "Todos os testes foram executados com código de saída zero e aprovados em ambiente controlado. "
+    ) * 35
+
+    chunks = formatters.split_text_for_speech(raw_long, max_chunk_chars=4000, max_parts=3)
+    assert len(chunks) >= 2, f"Esperado particionamento em 2+ partes, obteve {len(chunks)}"
+    assert len(chunks) <= 3, f"Máximo de partes excedido: {len(chunks)}"
+
+    for idx, c in enumerate(chunks):
+        assert "limite de tempo" not in c, f"Frase 'limite de tempo' encontrada na parte {idx+1}: {c}"
+        assert len(c) <= 4500, f"Parte {idx+1} muito longa: {len(c)}"
+        assert "[" not in c and "]" not in c, f"Caracteres especiais residuais na parte {idx+1}"
+
+    print(f"  [PASS] Particionamento inteligente de áudio aprovado ({len(chunks)} partes sem corte abrupto).")
+
+
 async def test_generate_speech_live():
     """Test real synthesis of speech generating valid MP3 file."""
     test_out = BASE_DIR / "temp" / f"test_reg_{int(time.time())}.mp3"
     test_out.parent.mkdir(exist_ok=True)
     try:
-        sample = "Este é um teste de regressão automatizado para validar a síntese de voz neural do Antigravity."
-        ok = await bot.generate_speech(sample, test_out)
+        sample = "Este é um teste de regressão automatizado para validar a síntese de voz neural do Antigravity com sanitização completa de caracteres especiais e sem cortes por tempo."
+        ok = await bot.generate_speech(sample, test_out, is_precleaned=False)
         assert ok, "generate_speech retornou False"
         assert test_out.exists(), "Arquivo de áudio não foi gerado no disco"
         size = test_out.stat().st_size
@@ -74,6 +131,8 @@ def main():
     print("\n--- Executando Suíte de Regressão TTS (Antigravity-Telegram-Bot) ---")
     test_endpoint_not_hijacked()
     test_prepare_text_for_speech()
+    test_special_characters_sanitization()
+    test_split_text_for_speech_no_cutoff()
     asyncio.run(test_generate_speech_live())
     print("--- Todos os testes de regressão de TTS passaram com sucesso! (100% OK) ---\n")
 

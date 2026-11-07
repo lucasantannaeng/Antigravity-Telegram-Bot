@@ -53,6 +53,7 @@ import edge_tts
 
 import telegram
 from telegram.error import NetworkError, TelegramError
+from telegram.request import HTTPXRequest
 from telegram import (
     Update,
     BotCommand,
@@ -481,22 +482,22 @@ async def transcribe_audio(audio_path: Path) -> Optional[str]:
     return None
 
 
-async def generate_speech(text: str, out_path: Path) -> bool:
+async def generate_speech(text: str, out_path: Path, is_precleaned: bool = False) -> bool:
     """Synthesizes high-definition Portuguese speech using Edge Neural TTS with phonetic sanitization."""
     try:
-        clean_text = formatters.prepare_text_for_speech(text, max_chars=6000)
+        clean_text = text if is_precleaned else formatters.prepare_text_for_speech(text, max_chars=15000)
         if not clean_text:
             return False
 
         communicate = edge_tts.Communicate(clean_text, TTS_VOICE)
         await communicate.save(str(out_path))
-        return True
+        return out_path.exists() and out_path.stat().st_size > 500
     except Exception as e:
         logger.warning(f"EdgeTTS primary voice ({TTS_VOICE}) failed: {e}. Attempting fallback voice pt-BR-FranciscaNeural...")
         try:
             communicate = edge_tts.Communicate(clean_text, "pt-BR-FranciscaNeural")
             await communicate.save(str(out_path))
-            return True
+            return out_path.exists() and out_path.stat().st_size > 500
         except Exception as e2:
             logger.error(f"EdgeTTS fallback error: {e2}")
             return False
@@ -660,7 +661,7 @@ async def execute_agy_continue(chat_id: int, topic_id: Optional[int]) -> Tuple[s
 
 async def execute_hermes_prompt(chat_id: int, prompt: str) -> Tuple[str, bool]:
     """Delegates a prompt directly to Hermes Agent CLI."""
-    cmd = ["hermes", "chat", "-q", prompt]
+    cmd = ["hermes", "chat", "-Q", "--oneshot", "-q", prompt]
     logger.info(f"Delegating to Hermes: {cmd}")
     start_t = time.time()
     WindowsPowerLock.acquire()
@@ -838,26 +839,33 @@ async def send_smart_delivery(
 
     # 2. Outbound Voice Synthesis (TTS) if enabled
     if voice_enabled:
-        audio_out = TEMP_DIR / f"tts_{int(time.time())}.mp3"
-        try:
-            await context.bot.send_chat_action(chat_id=chat_id, message_thread_id=topic_id, action=ChatAction.RECORD_VOICE)
-            if await generate_speech(text, audio_out):
-                with open(audio_out, "rb") as f:
-                    await context.bot.send_voice(
-                        chat_id=chat_id,
-                        message_thread_id=topic_id,
-                        voice=f,
-                        caption="🎙️ **Resposta em Áudio**",
-                        parse_mode=ParseMode.MARKDOWN
-                    )
-        except Exception as e:
-            logger.error(f"TTS delivery error: {e}")
-        finally:
-            if audio_out.exists():
-                try:
-                    audio_out.unlink()
-                except Exception:
-                    pass
+        chunks = formatters.split_text_for_speech(text, max_chunk_chars=4500, max_parts=3)
+        total_parts = len(chunks)
+        for idx, chunk in enumerate(chunks):
+            audio_out = TEMP_DIR / f"tts_{int(time.time())}_{chat_id}_p{idx+1}.mp3"
+            try:
+                await context.bot.send_chat_action(chat_id=chat_id, message_thread_id=topic_id, action=ChatAction.RECORD_VOICE)
+                if await generate_speech(chunk, audio_out, is_precleaned=True):
+                    caption = "🎙️ **Resposta em Áudio**" if total_parts == 1 else f"🎙️ **Resposta em Áudio (Parte {idx+1}/{total_parts})**"
+                    with open(audio_out, "rb") as f:
+                        await context.bot.send_voice(
+                            chat_id=chat_id,
+                            message_thread_id=topic_id,
+                            voice=f,
+                            caption=caption,
+                            parse_mode=ParseMode.MARKDOWN,
+                            write_timeout=180.0,
+                            read_timeout=120.0,
+                            connect_timeout=30.0
+                        )
+            except Exception as e:
+                logger.error(f"TTS delivery error (part {idx+1}/{total_parts}): {e}")
+            finally:
+                if audio_out.exists():
+                    try:
+                        audio_out.unlink()
+                    except Exception:
+                        pass
 
 
 # ── 9. Command Handlers ──────────────────────────────────────────────────────
@@ -2341,9 +2349,16 @@ def main():
     logger.info(f"📁 Workspace Padrão: {DEFAULT_WORKSPACE}")
     logger.info(f"🔒 Usuários Autorizados: {ALLOWED_USERS}")
 
+    http_request = HTTPXRequest(
+        connect_timeout=30.0,
+        read_timeout=60.0,
+        write_timeout=120.0,
+        pool_timeout=30.0
+    )
     application = (
         ApplicationBuilder()
         .token(TELEGRAM_BOT_TOKEN)
+        .request(http_request)
         .post_init(post_init_setup)
         .build()
     )

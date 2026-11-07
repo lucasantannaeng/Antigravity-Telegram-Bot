@@ -242,6 +242,30 @@ _EMOJI_PATTERN = re.compile(
     r'|[📌🔹•💡✨🚨⚠️🛑ℹ️📝✅❌💬⚡🚀🔍⚙️⌛🖼️📎🤔👍]'
 )
 
+_SPEECH_CALLOUT_NAMES = {
+    "NOTE": "Nota",
+    "TIP": "Dica",
+    "IMPORTANT": "Importante",
+    "WARNING": "Atenção",
+    "CAUTION": "Cuidado",
+    "INFO": "Informação",
+    "TODO": "A fazer",
+    "SUCCESS": "Sucesso",
+    "FAILURE": "Falha"
+}
+
+_SPEECH_ABBREVIATIONS = [
+    (r'\bex\.:?\b', 'por exemplo:'),
+    (r'\bobs\.:?\b', 'observação:'),
+    (r'\baprox\.\b', 'aproximadamente'),
+    (r'\bvs\.\b', 'versus'),
+    (r'\betc\.\b', 'etcétera'),
+    (r'\bref\.\b', 'referência'),
+    (r'\bcap\.\b', 'capítulo'),
+    (r'\bpág\.\b', 'página'),
+    (r'\bresp\.\b', 'resposta'),
+]
+
 
 def _speech_url_replacer(match: re.Match) -> str:
     """Replaces raw URLs with natural speech-friendly descriptions."""
@@ -255,26 +279,39 @@ def _speech_url_replacer(match: re.Match) -> str:
     elif "akitaonrails.com" in domain:
         return " link do artigo do Akita no chat "
     elif domain:
-        return f" link do site {domain} disponível no chat "
+        clean_domain = domain.replace('.', ' ponto ')
+        return f" link do site {clean_domain} disponível no chat "
     return " link compartilhado no chat "
 
 
-def prepare_text_for_speech(text: str, max_chars: int = 6000) -> str:
+def prepare_text_for_speech(text: str, max_chars: int = 15000) -> str:
     """
     Transforms rich markdown agent outputs into clean, natural Portuguese speech for Edge Neural TTS:
-    - Replaces huge code blocks with natural contextual announcements
-    - Converts raw URLs to speech-friendly verbal references
-    - Strips 100% of emojis, symbols, dingbats, and variation selectors (zero emoji reading)
-    - Removes raw dividers (---), markdown tags (**, ##, ```), and bullet symbols
-    - Expands text limit up to 6,000 characters (~5 min of audio)
+    - Eliminates special characters, brackets, quotes, and symbols from being spoken out loud
+    - Replaces code blocks with natural contextual audio announcements
+    - Converts markdown links to anchor text and raw URLs to spoken references
+    - Strips 100% of emojis, symbols, dingbats, and variation selectors
+    - Expands currency (R$ -> reais), percentages, math comparisons (->, !=, ==, >=, <=)
+    - Expands technical abbreviations and converts underscores in identifiers to spaces
+    - Generous default capacity (15,000 chars) with graceful sentence boundary fallback
     """
     if not text:
         return ""
 
-    # 1. Ensure tables are cards
+    # 1. Convert pipe tables to readable mobile cards first
     text = convert_tables_to_cards(text)
 
-    # 2. Replace code blocks with clean audio descriptions
+    # 2. Convert Obsidian Wikilinks: [[path/note|alias]] -> alias, [[path/note]] -> note
+    text = re.sub(
+        r'\[\[(?:[^|\]]*\|)?([^\]]+)\]\]',
+        lambda m: m.group(1).split('/')[-1].replace('_', ' ').strip(),
+        text
+    )
+
+    # 3. Convert Markdown Links: [Anchor Text](http...) -> Anchor Text
+    text = re.sub(r'\[([^\]]+)\]\([^\)]+\)', r'\1', text)
+
+    # 4. Replace code blocks with clean audio descriptions
     def _code_replacer(m):
         code_str = m.group(0)
         lines = [l.strip() for l in code_str.split("\n") if l.strip()]
@@ -282,27 +319,124 @@ def prepare_text_for_speech(text: str, max_chars: int = 6000) -> str:
         if len(lines) > 0 and lines[0].startswith("```"):
             lang = lines[0].replace("```", "").strip()
         lang_desc = f"em {lang}" if lang else ""
-        return f" . Bloco de código {lang_desc} detalhado no chat. "
+        return f"\n. Bloco de código {lang_desc} detalhado no chat.\n"
 
     text = re.sub(r'```[\s\S]*?```', _code_replacer, text)
 
-    # 3. Replace raw URLs
+    # 5. Replace bare URLs
     text = re.sub(r'https?://(?:www\.)?([a-zA-Z0-9.-]+)(?:/[^\s]*)?', _speech_url_replacer, text)
 
-    # 4. Remove horizontal rules (---, ***, ___, ===)
+    # 6. Remove HTML Tags
+    text = re.sub(r'<[^>]+>', ' ', text)
+
+    # 7. Convert GitHub Callouts (> [!NOTE], etc.) and Blockquotes
+    def _callout_replacer(m):
+        ctype = m.group(1).upper()
+        name = _SPEECH_CALLOUT_NAMES.get(ctype, ctype.title())
+        content = m.group(2).strip()
+        return f"{name}: {content}" if content else f"{name}:"
+
+    text = re.sub(r'^>\s*\[!([A-Za-z]+)\]\s*(.*)$', _callout_replacer, text, flags=re.MULTILINE)
+    text = re.sub(r'^>\s*', '', text, flags=re.MULTILINE)
+
+    # 8. Naturalize common file extensions: bot.py -> bot ponto py (avoids sentence split on dot)
+    text = re.sub(
+        r'\b([a-zA-Z0-9_-]+)\.(py|js|ts|json|html|css|md|sql|db|log|sh|yml|yaml|txt|csv|pdf)\b',
+        r'\1 ponto \2',
+        text
+    )
+
+    # 9. Markdown Headers: # Header -> Header. (period ensures natural voice pause)
+    text = re.sub(r'^(?:#{1,6})\s+(.+)$', r'\1.', text, flags=re.MULTILINE)
+
+    # 10. Horizontal Rules (---, ***, ___, ===)
     text = re.sub(r'(?m)^(?:-{3,}|\*{3,}|_{3,}|={3,})\s*$', '', text)
 
-    # 5. Remove Markdown syntax
-    text = re.sub(r'^(?:#{1,6})\s+', '', text, flags=re.MULTILINE)
-    text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)
-    text = re.sub(r'\*([^*]+)\*', r'\1', text)
-    text = re.sub(r'_([^_]+)_', r'\1', text)
-    text = re.sub(r'`([^`]+)`', r'\1', text)
-    text = re.sub(r'~~([^~]+)~~', r'\1', text)
-    text = re.sub(r'^>\s*(?:\[![A-Za-z]+\])?\s*', '', text, flags=re.MULTILINE)
-    text = re.sub(r'^[•\-\*]\s+', '', text, flags=re.MULTILINE)
+    # 11. Currency formatting for speech
+    text = re.sub(r'R\$\s*(\d+(?:[.,]\d+)*)', r'\1 reais', text)
+    text = re.sub(r'US\$\s*(\d+(?:[.,]\d+)*)', r'\1 dólares', text)
+    text = re.sub(r'\$\s*(\d+(?:[.,]\d+)*)', r'\1 dólares', text)
+    text = re.sub(r'€\s*(\d+(?:[.,]\d+)*)', r'\1 euros', text)
 
-    # 6. Ultra-Comprehensive Unicode Emoji, Symbol & Pictograph Filtering
+    # 12. Percentages
+    text = re.sub(r'(\d+)%', r'\1 por cento', text)
+
+    # 13. Technical & comparison operators
+    text = re.sub(r'\s*(?:-->|->)\s*', ' para ', text)
+    text = re.sub(r'\s*=>\s*', ' resulta em ', text)
+    text = re.sub(r'\s*!=\s*', ' diferente de ', text)
+    text = re.sub(r'\s*==\s*', ' igual a ', text)
+    text = re.sub(r'\s*>=\s*', ' maior ou igual a ', text)
+    text = re.sub(r'\s*<=\s*', ' menor ou igual a ', text)
+    text = re.sub(r'(\d+)\s*>\s*(\d+)', r'\1 maior que \2', text)
+    text = re.sub(r'(\d+)\s*<\s*(\d+)', r'\1 menor que \2', text)
+    text = re.sub(r'(?:±|\+/-)', ' mais ou menos ', text)
+    text = re.sub(r'\s*&\s*', ' e ', text)
+
+    # 14. Windows file paths: replace backslashes and forward slashes with spaces
+    def _path_cleaner(m):
+        return m.group(0).replace('\\', ' ').replace('/', ' ')
+
+    text = re.sub(r'[A-Za-z]:[\\/][A-Za-z0-9_.\/\\ -]+', _path_cleaner, text)
+
+    # 15. Markdown formatting syntax (bold, italic, strikethrough, inline code)
+    text = re.sub(r'\*\*([^*]+)\*\*', r'\1', text)
+    text = re.sub(r'(?<!\w)\*([^*]+)\*(?!\w)', r'\1', text)
+    text = re.sub(r'(?<!\w)__([^_]+)__(?!\w)', r'\1', text)
+    text = re.sub(r'(?<!\w)_([^_]+)_(?!\w)', r'\1', text)
+    text = re.sub(r'~~([^~]+)~~', r'\1', text)
+    text = re.sub(r'`([^`]+)`', r'\1', text)
+
+    # 16. Hyphen handling: preserve natural Portuguese enclitic pronouns (Lembre-se, diga-me),
+    # but replace technical hyphens (Antigravity-Telegram-Bot -> Antigravity Telegram Bot)
+    _ENCLISIS_RE = re.compile(
+        r'\b([a-zA-ZÀ-ÿ]+)-(se|me|te|nos|vos|lhe|lhes|o|a|os|as|lo|la|los|las|no|na|nas)\b',
+        re.IGNORECASE
+    )
+    text = _ENCLISIS_RE.sub(r'\1___ENCLISIS___\2', text)
+    text = re.sub(r'(?<=[a-zA-Z0-9])-(?=[a-zA-Z0-9])', ' ', text)
+    text = text.replace('___ENCLISIS___', '-')
+    text = re.sub(r'-{2,}', ' ', text)
+
+    # 17. Underscores: eliminate all underscores in identifiers (e.g. voice_out_enabled -> voice out enabled)
+    text = text.replace('_', ' ')
+
+    # 18. Parentheses: remove parenthesis wrappers so voice modulates naturally without reading "parênteses"
+    text = re.sub(r'[()]', ' ', text)
+
+    # 19. Brackets and braces: eliminate [ ] { }
+    text = re.sub(r'[\[\]{}]', ' ', text)
+
+    # 20. Quotes: remove straight and curly quotes
+    text = re.sub(r'["\'`“”‘’«»]', '', text)
+
+    # 21. Standalone symbols: #, @, |, \, ~, ^
+    text = re.sub(r'#(\d+)', r'número \1', text)
+    text = re.sub(r'#([A-Za-zÀ-ÿ]\w*)', r'\1', text)
+    text = re.sub(r'@([A-Za-zÀ-ÿ0-9]+)', r'\1', text)
+    text = re.sub(r'[\\|~^]', ' ', text)
+
+    # 22. Expand standard speech abbreviations
+    for pattern, repl in _SPEECH_ABBREVIATIONS:
+        text = re.sub(pattern, repl, text, flags=re.IGNORECASE)
+
+    # 23. Line-by-line list bullet cleaning & sentence pacing
+    lines = text.split('\n')
+    processed_lines = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        # Strip leading bullet/list symbols (even if indented)
+        stripped = re.sub(r'^[•·‣⁃◦※★☆✓✔✕✖✗✘\-\*\+]\s+', '', stripped)
+        # Ensure sentence punctuation at the end of each item for a natural pause
+        if stripped and stripped[-1] not in '.!?:;':
+            stripped += '.'
+        processed_lines.append(stripped)
+
+    text = " ".join(processed_lines)
+
+    # 24. Ultra-Comprehensive Unicode Emoji, Symbol & Pictograph Filtering
     clean_chars = []
     for char in text:
         code = ord(char)
@@ -324,26 +458,23 @@ def prepare_text_for_speech(text: str, max_chars: int = 6000) -> str:
         if cat in ('So', 'Sk', 'Co', 'Cn'):
             continue
 
-        # Specific symbol blocks that might have Sm/Po/Ll categories but are used as icons:
-        # Dingbats, Miscellaneous Symbols, Arrows, Box Drawing, Geometric Shapes, SMP symbols
-        if (0x2190 <= code <= 0x21FF or  # Arrows (➔, ➜, ⬅, ⬆, ⬇)
-            0x2300 <= code <= 0x23FF or  # Misc Technical (⏰, ⏱, ⌛, ⌨)
+        # Specific symbol blocks used as icons:
+        if (0x2190 <= code <= 0x21FF or  # Arrows
+            0x2300 <= code <= 0x23FF or  # Misc Technical
             0x2460 <= code <= 0x24FF or  # Enclosed Alphanumerics
             0x2500 <= code <= 0x257F or  # Box Drawing
             0x2580 <= code <= 0x259F or  # Block Elements
-            0x25A0 <= code <= 0x25FF or  # Geometric Shapes (■, ◆, 🟢, 🔴)
-            0x2600 <= code <= 0x27BF or  # Misc Symbols and Dingbats (⚠️, ⚡, ☕, ✨, ❌, ✅)
+            0x25A0 <= code <= 0x25FF or  # Geometric Shapes
+            0x2600 <= code <= 0x27BF or  # Misc Symbols and Dingbats
             0x2900 <= code <= 0x297F or  # Supplemental Arrows
-            0x2B00 <= code <= 0x2BFF or  # Misc Symbols and Arrows (⭐, ⬛, ⬜)
+            0x2B00 <= code <= 0x2BFF or  # Misc Symbols and Arrows
             0x3200 <= code <= 0x32FF or  # Enclosed CJK
-            0x1F000 <= code <= 0x1FFFF): # All SMP Symbols (Emoticons, Transport, Alchemical, etc.)
+            0x1F000 <= code <= 0x1FFFF): # All SMP Symbols
             continue
 
-        # Specific known icon characters like ℹ (U+2139), ™, ©, ®
         if code in (0x2139, 0x2122, 0x00A9, 0x00AE):
             continue
 
-        # Decorative bullet characters
         if char in '•·‣⁃◦※★☆✓✔✕✖✗✘☛☞☝☟☜☚':
             continue
 
@@ -351,18 +482,67 @@ def prepare_text_for_speech(text: str, max_chars: int = 6000) -> str:
 
     text = "".join(clean_chars)
 
-    # 7. Clean up stray punctuation and whitespace
-    text = re.sub(r'[\\|~^<>]', ' ', text)
-    text = re.sub(r'\s*([.,!?;:])\s*', r'\1 ', text)
+    # 25. Safe Punctuation Normalization (DO NOT BREAK NUMBERS OR TIMES)
+    # Add space after punctuation ONLY if followed immediately by a letter
+    text = re.sub(r'([.,!?;:])(?=[A-Za-zÀ-ÿ])', r'\1 ', text)
+    # Clean redundant punctuation and spaces
+    text = re.sub(r',\s*,+', ',', text)
+    text = re.sub(r'\s*\.\s*\.+', '... ', text)
+    text = re.sub(r'\s+([.,!?;:])', r'\1', text)
     text = re.sub(r'\s+', ' ', text).strip()
 
-    # 8. Limit to max_chars with graceful sentence boundary truncation
+    # 26. Graceful boundary check if max_chars is specified
     if len(text) > max_chars:
         truncated = text[:max_chars]
         last_period = max(truncated.rfind('. '), truncated.rfind('! '), truncated.rfind('? '))
         if last_period > max_chars * 0.75:
-            text = truncated[:last_period + 1] + " Áudio completo resumido por limite de tempo. Confira todos os detalhes no texto do chat."
+            text = truncated[:last_period + 1] + " Para a conclusão detalhada e tabelas complementares, consulte o relatório completo no chat."
         else:
-            text = truncated + "... Confira todos os detalhes no texto do chat."
+            text = truncated.rstrip('. ') + "... Consulte o relatório completo no chat."
 
     return text
+
+
+def split_text_for_speech(text: str, max_chunk_chars: int = 4500, max_parts: int = 3) -> List[str]:
+    """
+    Cleans text and splits it into logical speech chunks for sequential Telegram voice messages.
+    Prevents arbitrary truncation while keeping each audio segment under Telegram upload limits.
+    """
+    cleaned = prepare_text_for_speech(text, max_chars=max_chunk_chars * max_parts + 2000)
+    if not cleaned:
+        return []
+
+    if len(cleaned) <= max_chunk_chars:
+        return [cleaned]
+
+    # Split into clean sentences
+    sentences = re.split(r'(?<=[.!?])\s+', cleaned)
+    if not sentences:
+        sentences = [cleaned]
+
+    chunks = []
+    current_chunk = []
+    current_len = 0
+
+    for s in sentences:
+        s = s.strip()
+        if not s:
+            continue
+        if current_len + len(s) + 1 > max_chunk_chars and current_chunk:
+            chunks.append(" ".join(current_chunk).strip())
+            current_chunk = [s]
+            current_len = len(s)
+        else:
+            current_chunk.append(s)
+            current_len += len(s) + 1
+
+    if current_chunk:
+        chunks.append(" ".join(current_chunk).strip())
+
+    # Cap to max_parts to avoid spamming the chat on gargantuan log outputs
+    if len(chunks) > max_parts:
+        capped = chunks[:max_parts]
+        capped[-1] = capped[-1].rstrip('. ') + ". Para mais detalhes e tabelas complementares, consulte o relatório completo no chat."
+        return capped
+
+    return chunks

@@ -1,4 +1,4 @@
-﻿import unittest
+import unittest
 import formatters
 
 class TestFormatters(unittest.TestCase):
@@ -79,6 +79,57 @@ Para mais detalhes, consulte https://github.com/akitaonrails/ai-memory ou https:
         # Prose text preserved
         self.assertIn("Relatório Técnico", speech)
         self.assertIn("Lembre-se de rodar os testes", speech)
+
+    def test_speech_markdown_links_and_wikilinks(self):
+        raw = "Veja a [Documentação Oficial](https://google.com) e a nota [[03_Recursos/Antigravity_Guia_Mestre]]."
+        speech = formatters.prepare_text_for_speech(raw)
+        self.assertNotIn("[", speech)
+        self.assertNotIn("]", speech)
+        self.assertNotIn("https://", speech)
+        self.assertIn("Documentação Oficial", speech)
+        self.assertIn("Antigravity Guia Mestre", speech)
+
+    def test_speech_operators_and_currency(self):
+        raw = "O valor é R$ 150,00 (+10% de taxa). Comparação: 10 >= 5 e x != y e A -> B."
+        speech = formatters.prepare_text_for_speech(raw)
+        self.assertIn("150,00 reais", speech)
+        self.assertIn("10 por cento", speech)
+        self.assertIn("maior ou igual a", speech)
+        self.assertIn("diferente de", speech)
+        self.assertIn("para", speech)
+        self.assertNotIn("R$", speech)
+        self.assertNotIn(">=", speech)
+        self.assertNotIn("!=", speech)
+        self.assertNotIn("->", speech)
+
+    def test_speech_identifiers_and_file_extensions(self):
+        raw = "Verifique `voice_out_enabled = True` no arquivo `bot.py` e `state.db`."
+        speech = formatters.prepare_text_for_speech(raw)
+        self.assertNotIn("`", speech)
+        self.assertNotIn("voice_out_enabled", speech)
+        self.assertIn("voice out enabled", speech)
+        self.assertIn("bot ponto py", speech)
+        self.assertIn("state ponto db", speech)
+
+    def test_speech_punctuation_and_numbers(self):
+        raw = "Medição: 1.500,50 kWh às 14:30 na versão v1.38.0."
+        speech = formatters.prepare_text_for_speech(raw)
+        self.assertIn("1.500,50", speech)
+        self.assertIn("14:30", speech)
+        self.assertIn("v1.38.0", speech)
+        self.assertNotIn("1. 500", speech)
+        self.assertNotIn("14: 30", speech)
+
+    def test_split_text_for_speech_chunking(self):
+        raw = ("Este é um parágrafo de análise técnica abrangente. O sistema Antigravity gerou dados completos. " * 30)
+        chunks = formatters.split_text_for_speech(raw, max_chunk_chars=1200, max_parts=3)
+        self.assertGreaterEqual(len(chunks), 2)
+        self.assertLessEqual(len(chunks), 3)
+        for c in chunks:
+            self.assertLessEqual(len(c), 1400)
+            self.assertNotIn("limite de tempo", c)
+            self.assertNotIn("[", c)
+            self.assertNotIn("]", c)
 
 if __name__ == "__main__":
     unittest.main()
