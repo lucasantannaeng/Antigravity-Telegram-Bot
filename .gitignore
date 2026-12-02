@@ -238,3 +238,4 @@ pnpm-debug.log*
 *.rar
 
 .codebase-memory/
+graphify-out/

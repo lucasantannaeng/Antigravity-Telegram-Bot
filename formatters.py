@@ -35,7 +35,7 @@ _CALLOUT_ICONS = {
 }
 
 
-def _protect_code_blocks(text: str) -> Tuple[str, List[str]]:
+def _protect_code_blocks(text: str) -> tuple[str, list[str]]:
     """Extracts and protects code blocks from regex modifications."""
     code_blocks = []
 
@@ -47,7 +47,7 @@ def _protect_code_blocks(text: str) -> Tuple[str, List[str]]:
     return protected, code_blocks
 
 
-def _restore_code_blocks(text: str, code_blocks: List[str]) -> str:
+def _restore_code_blocks(text: str, code_blocks: list[str]) -> str:
     """Restores protected code blocks."""
     for idx, block in enumerate(code_blocks):
         text = text.replace(f"___CODE_BLOCK_SLOT_{idx}___", block)
@@ -503,7 +503,7 @@ def prepare_text_for_speech(text: str, max_chars: int = 15000) -> str:
     return text
 
 
-def split_text_for_speech(text: str, max_chunk_chars: int = 4500, max_parts: int = 3) -> List[str]:
+def split_text_for_speech(text: str, max_chunk_chars: int = 4500, max_parts: int = 3) -> list[str]:
     """
     Cleans text and splits it into logical speech chunks for sequential Telegram voice messages.
     Prevents arbitrary truncation while keeping each audio segment under Telegram upload limits.

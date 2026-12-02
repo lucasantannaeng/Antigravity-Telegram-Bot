@@ -109,8 +109,8 @@ for uid in ALLOWED_USERS_RAW.split(","):
         ALLOWED_USERS.add(int(uid))
 
 TASK_SEMAPHORE = asyncio.Semaphore(2)
-ACTIVE_PROCESSES: Dict[int, asyncio.subprocess.Process] = {}
-PENDING_CONFIRMATIONS: Dict[str, str] = {}
+ACTIVE_PROCESSES: dict[int, asyncio.subprocess.Process] = {}
+PENDING_CONFIRMATIONS: dict[str, str] = {}
 BOT_START_TIME = time.time()
 METRICS_SERVER_TASK = None
 
@@ -233,10 +233,10 @@ class StateDB:
             """)
             conn.commit()
 
-    def _get_scope_key(self, chat_id: int, topic_id: Optional[int] = None) -> str:
+    def _get_scope_key(self, chat_id: int, topic_id: int | None = None) -> str:
         return f"{chat_id}:{topic_id}" if topic_id else str(chat_id)
 
-    def get_settings(self, chat_id: int, topic_id: Optional[int] = None) -> dict:
+    def get_settings(self, chat_id: int, topic_id: int | None = None) -> dict:
         scope_key = self._get_scope_key(chat_id, topic_id)
         with self._get_conn() as conn:
             cursor = conn.cursor()
@@ -257,10 +257,10 @@ class StateDB:
                 "agent_mode": "build"
             }
 
-    def get_user_settings(self, chat_id: int, topic_id: Optional[int] = None) -> dict:
+    def get_user_settings(self, chat_id: int, topic_id: int | None = None) -> dict:
         return self.get_settings(chat_id, topic_id)
 
-    def set_voice_enabled(self, chat_id: int, topic_id: Optional[int] = None, enabled: bool = True):
+    def set_voice_enabled(self, chat_id: int, topic_id: int | None = None, enabled: bool = True):
         if isinstance(topic_id, bool):
             enabled = topic_id
             topic_id = None
@@ -273,7 +273,7 @@ class StateDB:
             """, (scope_key, int(enabled), time.time()))
             conn.commit()
 
-    def set_model(self, chat_id: int, topic_id: Optional[int] = None, model: str = "auto"):
+    def set_model(self, chat_id: int, topic_id: int | None = None, model: str = "auto"):
         scope_key = self._get_scope_key(chat_id, topic_id)
         with self._get_conn() as conn:
             conn.execute("""
@@ -283,7 +283,7 @@ class StateDB:
             """, (scope_key, model, time.time()))
             conn.commit()
 
-    def set_agent_mode(self, chat_id: int, topic_id: Optional[int] = None, mode: str = "build"):
+    def set_agent_mode(self, chat_id: int, topic_id: int | None = None, mode: str = "build"):
         scope_key = self._get_scope_key(chat_id, topic_id)
         with self._get_conn() as conn:
             conn.execute("""
@@ -293,7 +293,7 @@ class StateDB:
             """, (scope_key, mode, time.time()))
             conn.commit()
 
-    def set_workspace(self, chat_id: int, topic_id: Optional[int] = None, workspace: Path = DEFAULT_WORKSPACE):
+    def set_workspace(self, chat_id: int, topic_id: int | None = None, workspace: Path = DEFAULT_WORKSPACE):
         scope_key = self._get_scope_key(chat_id, topic_id)
         with self._get_conn() as conn:
             conn.execute("""
@@ -314,7 +314,7 @@ class StateDB:
         except Exception as e:
             logger.warning(f"Failed to record metric: {e}")
 
-    def get_recent_history(self, limit: int = 6) -> List[Tuple]:
+    def get_recent_history(self, limit: int = 6) -> list[tuple]:
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id, command_type, prompt_summary, duration_sec, success, timestamp FROM metrics ORDER BY id DESC LIMIT ?", (limit,))
@@ -328,7 +328,7 @@ class StateDB:
             )
             conn.commit()
 
-    def get_blackboard_recent(self, limit: int = 5) -> List[Tuple]:
+    def get_blackboard_recent(self, limit: int = 5) -> list[tuple]:
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id, sender_agent, target_agent, topic, content, status, timestamp FROM blackboard ORDER BY id DESC LIMIT ?", (limit,))
@@ -357,7 +357,7 @@ class StateDB:
             """, (draft_id, note_path, note_name, post_text, time.time(), time.time()))
             conn.commit()
 
-    def get_linkedin_draft(self, draft_id: str) -> Optional[dict]:
+    def get_linkedin_draft(self, draft_id: str) -> dict | None:
         with self._get_conn() as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id, note_path, note_name, post_text, status, angle FROM linkedin_queue WHERE id = ?", (draft_id,))
@@ -445,7 +445,7 @@ class WindowsPowerLock:
 
 # ── 5. Audio & Voice Engine (STT + TTS) ──────────────────────────────────────
 
-async def transcribe_audio(audio_path: Path) -> Optional[str]:
+async def transcribe_audio(audio_path: Path) -> str | None:
     """Transcribes audio with Groq Whisper Turbo (<300ms) or Gemini fallback."""
     if GROQ_API_KEY:
         try:
@@ -469,11 +469,14 @@ async def transcribe_audio(audio_path: Path) -> Optional[str]:
                 audio_bytes = f.read()
             response = await asyncio.to_thread(
                 client.models.generate_content,
-                model="gemini-2.5-flash",
+                model="gemini-4-hydrogen",
                 contents=[
                     "Transcreva o áudio a seguir em português com máxima fidelidade. Retorne APENAS o texto.",
                     genai.types.Part.from_bytes(data=audio_bytes, mime_type="audio/ogg")
-                ]
+                ],
+                config=genai.types.GenerateContentConfig(
+                    thinking_config=genai.types.ThinkingConfig(thinking_level="medium")
+                )
             )
             return response.text.strip() if response and response.text else None
         except Exception as e:
@@ -505,7 +508,7 @@ async def generate_speech(text: str, out_path: Path, is_precleaned: bool = False
 
 # ── 6. Intelligent Query Classifier & Mode Injection ─────────────────────────
 
-def classify_model_for_query(prompt: str, configured_model: str) -> Tuple[Optional[str], bool]:
+def classify_model_for_query(prompt: str, configured_model: str) -> tuple[str | None, bool]:
     """Returns (custom_model_id, is_high_effort) based on query and settings."""
     if configured_model and configured_model not in ["auto", "default"]:
         return configured_model, False
@@ -537,7 +540,7 @@ def is_authorized(user_id: int) -> bool:
     return user_id in ALLOWED_USERS
 
 
-async def execute_agy_prompt(chat_id: int, topic_id: Optional[int], prompt: str) -> Tuple[str, bool]:
+async def execute_agy_prompt(chat_id: int, topic_id: int | None, prompt: str) -> tuple[str, bool]:
     """Executes agy CLI command with dynamic model routing, semaphore & power lock."""
     cfg = db.get_settings(chat_id, topic_id)
     custom_model, is_high_effort = classify_model_for_query(prompt, cfg["active_model"])
@@ -589,7 +592,7 @@ async def execute_agy_prompt(chat_id: int, topic_id: Optional[int], prompt: str)
 
     except asyncio.CancelledError:
         return "🛑 **Execução cancelada pelo usuário.**", False
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return f"⏱️ **Timeout:** Excedeu o limite de {AGY_TIMEOUT} segundos.", False
     except Exception as e:
         logger.error(f"Execution error: {e}", exc_info=True)
@@ -600,7 +603,7 @@ async def execute_agy_prompt(chat_id: int, topic_id: Optional[int], prompt: str)
         trim_process_memory()
 
 
-async def execute_agy_continue(chat_id: int, topic_id: Optional[int]) -> Tuple[str, bool]:
+async def execute_agy_continue(chat_id: int, topic_id: int | None) -> tuple[str, bool]:
     """Resumes the most recent conversation using agy --continue in the active workspace."""
     cfg = db.get_settings(chat_id, topic_id)
     workspace = cfg["active_workspace"]
@@ -648,7 +651,7 @@ async def execute_agy_continue(chat_id: int, topic_id: Optional[int]) -> Tuple[s
 
     except asyncio.CancelledError:
         return "🛑 **Execução cancelada pelo usuário.**", False
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return f"⏱️ **Timeout:** Excedeu o limite de {AGY_TIMEOUT} segundos.", False
     except Exception as e:
         logger.error(f"Execution continue error: {e}", exc_info=True)
@@ -659,7 +662,7 @@ async def execute_agy_continue(chat_id: int, topic_id: Optional[int]) -> Tuple[s
         trim_process_memory()
 
 
-async def execute_hermes_prompt(chat_id: int, prompt: str) -> Tuple[str, bool]:
+async def execute_hermes_prompt(chat_id: int, prompt: str) -> tuple[str, bool]:
     """Delegates a prompt directly to Hermes Agent CLI."""
     cmd = ["hermes", "chat", "-Q", "--oneshot", "-q", prompt]
     logger.info(f"Delegating to Hermes: {cmd}")
@@ -732,13 +735,13 @@ async def live_progress_updater(message, stop_event: asyncio.Event):
 
 async def send_smart_delivery(
     chat_id: int,
-    topic_id: Optional[int],
+    topic_id: int | None,
     text: str,
     context: ContextTypes.DEFAULT_TYPE,
     status_message=None,
     reply_to_message_id: int = None,
     send_audio_reply: bool = False,
-    reply_markup: Optional[InlineKeyboardMarkup] = None
+    reply_markup: InlineKeyboardMarkup | None = None
 ):
     """Delivers output: text, large file attachment if needed, interactive buttons, and optional audio voice response."""
     if not text.strip():
@@ -977,7 +980,7 @@ async def browse_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await render_file_browser(update, target_dir, target_dir, is_callback=False, topic_id=topic_id)
 
 
-async def render_file_browser(update, current_dir: Path, root_dir: Path, is_callback: bool = False, topic_id: Optional[int] = None):
+async def render_file_browser(update, current_dir: Path, root_dir: Path, is_callback: bool = False, topic_id: int | None = None):
     """Renders buttons for interactive directory navigation."""
     try:
         if not current_dir.exists() or not current_dir.is_dir():
@@ -1289,7 +1292,7 @@ async def cat_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"❌ Arquivo não encontrado: `{file_path}`", message_thread_id=topic_id, parse_mode=ParseMode.MARKDOWN)
             return
 
-        with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+        with open(file_path, encoding="utf-8", errors="replace") as f:
             content = f.read()
 
         await send_smart_delivery(chat_id, topic_id, f"📄 **`{file_path.name}`:**\n```\n{content}\n```", context, reply_to_message_id=update.message.message_id)
@@ -1886,8 +1889,8 @@ async def global_error_handler(update: object, context: ContextTypes.DEFAULT_TYP
 async def safe_edit_callback_text(
     query,
     text: str,
-    reply_markup: Optional[InlineKeyboardMarkup] = None,
-    parse_mode: Optional[str] = ParseMode.HTML
+    reply_markup: InlineKeyboardMarkup | None = None,
+    parse_mode: str | None = ParseMode.HTML
 ) -> bool:
     """Safely edits callback messages with HTML fallback to avoid Telegram API parse crashes."""
     try:
@@ -2151,7 +2154,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rel_path = data.split("br:f:", 1)[1]
         file_path = (root_ws / rel_path).resolve()
         try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+            with open(file_path, encoding="utf-8", errors="replace") as f:
                 content = f.read()
             content_preview = content[:2000] + ("\n...(truncado para exibição)" if len(content) > 2000 else "")
             await query.message.reply_text(f"📄 **`{file_path.name}`:**\n```\n{content_preview}\n```", parse_mode=ParseMode.MARKDOWN)
